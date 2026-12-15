@@ -1,0 +1,82 @@
+{
+  "name": "dsh-prompt-predictor",
+  "version": "1.0.0",
+  "description": "Codex-style inline next-prompt predictions for DeepSeek Harness: ghosts a predicted follow-up in the empty composer after each assistant reply; Tab inserts without sending.",
+  "type": "module",
+  "icon": "icon.svg",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "prediction-rules.mjs",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "README.en.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "cordis",
+    "plugin",
+    "prompt-prediction",
+    "composer-predictions",
+    "codex"
+  ],
+  "author": "Li WeiWei <133624996+chenjiangzi@users.noreply.github.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chenjiangzi/dsh-prompt-predictor.git"
+  },
+  "bugs": {
+    "url": "https://github.com/chenjiangzi/dsh-prompt-predictor/issues"
+  },
+  "homepage": "https://github.com/chenjiangzi/dsh-prompt-predictor#readme",
+  "dependencies": {
+    "@deepseek-ai/schemastery": "^3.18.1"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "^3.18.1",
+    "@deepseek-ai/dsh-client-ui-conversation": "*",
+    "@deepseek-ai/dsh-client-locale": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-client-ui-conversation": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-locale": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.2",
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "check": "node --check index.js && node --check prediction-rules.mjs && node --check client.js",
+    "test": "node tests/test-units.mjs && node tests/test-host.mjs && node tests/test-client.mjs",
+    "pack": "node -e \"require('node:fs').mkdirSync('dist',{recursive:true})\" && npm pack --pack-destination dist"
+  }
+}

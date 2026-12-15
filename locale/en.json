@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Prompt Predictor",
+    "description": "Codex-style inline prompt predictions: after each assistant reply, ghosts the predicted next prompt in the empty composer; press Tab to insert an editable draft without sending, Esc to dismiss, or ↻ / Alt+↓ to reroll."
+  }
+}

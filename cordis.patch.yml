@@ -1,0 +1,6 @@
+# Bundle patch layer: loads the Host entry for dsh-prompt-predictor.
+# The package.json `dsh.client` declaration makes the web/desktop UI load
+# `./client`, which mounts the inline ghost-text predictor and settings page.
+- insert:
+    - id: dsh-prompt-predictor
+      name: dsh-prompt-predictor
