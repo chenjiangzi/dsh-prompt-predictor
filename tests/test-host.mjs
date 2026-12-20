@@ -14,7 +14,15 @@ async function test(label, fn) {
 	}
 }
 
-function createHostHarness({ initialConfig = {}, messages = [], running = false, modelSelection = { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' }, streamBehavior } = {}) {
+function createHostHarness({
+	initialConfig = {},
+	messages = [],
+	running = false,
+	modelSelection = { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' },
+	requestHeader = undefined,
+	toolHistory = undefined,
+	streamBehavior,
+} = {}) {
 	const routes = new Map();
 	const liveRowConfig = { ...initialConfig };
 	let deriveReads = 0;
@@ -26,6 +34,12 @@ function createHostHarness({ initialConfig = {}, messages = [], running = false,
 		deriveMessages() {
 			deriveReads += 1;
 			return messages;
+		},
+		requestHeader() {
+			return requestHeader;
+		},
+		toolHistory() {
+			return toolHistory;
 		},
 	};
 	const sessions = new Map([['s1', session]]);
@@ -55,7 +69,7 @@ function createHostHarness({ initialConfig = {}, messages = [], running = false,
 					await streamBehavior.onPrepare(opts, llmCalls.length);
 				}
 				return {
-					config: { provider: opts.provider, model: opts.model, maxTokens: opts.maxTokens },
+					config: { provider: opts.provider, model: opts.model, maxTokens: opts.maxTokens, ...(opts.reasoningEffort === undefined ? {} : { reasoningEffort: opts.reasoningEffort }) },
 					async *stream(params) {
 						llmCalls.push({ stage: 'stream', params });
 						const chunks = typeof streamBehavior?.chunks === 'function'
@@ -126,7 +140,112 @@ await test('exports plugin metadata and volatile Config schema', () => {
 	}
 });
 
-await test('POST /api/prompt-predict generates suggestion with typed content parts and downgraded reasoningEffort', async () => {
+await test('Codex Fork-Prefix Mode preserves exact parent system/messages/tools/toolHistory and reports cacheReadTokens', async () => {
+	const parentTools = [{ name: 'bash', description: 'Run shell', parameters: { type: 'object' } }];
+	const parentToolHistory = { active: parentTools, additions: [] };
+	const parentMessages = [
+		{ role: 'system', content: [{ type: 'text', text: 'You are DSH coding agent.' }] },
+		{ id: 'u1', role: 'user', content: [{ type: 'text', text: '帮我修一下 auth.ts 的超时 bug' }] },
+		{ id: 'a1', role: 'assistant', content: [{ type: 'tool-call', id: 'tc1', name: 'edit_file', arguments: { path: 'src/auth.ts' } }] },
+		{ role: 'tool', toolCallId: 'tc1', content: [{ type: 'text', text: 'Edited src/auth.ts' }] },
+		{ id: 'a2', role: 'assistant', content: [{ type: 'text', text: '已修复 src/auth.ts 的超时逻辑，还没跑测试。' }] },
+	];
+	const harness = createHostHarness({
+		messages: parentMessages,
+		requestHeader: {
+			config: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' },
+			tools: parentTools,
+		},
+		toolHistory: parentToolHistory,
+		streamBehavior: {
+			chunks() {
+				return [
+					{ type: 'text-delta', text: '跑一下 auth 相关测试验证一下' },
+					{ type: 'usage', usage: { inputTokens: 4200, cacheReadTokens: 3980, outputTokens: 16 } },
+					{ type: 'finish', reason: { kind: 'stop' } },
+				];
+			},
+		},
+	});
+
+	const res = await harness.callRoute('/api/prompt-predict', { body: { sessionId: 's1' } });
+	assert.equal(res.ok, true);
+	assert.equal(res.mode, 'fork-prefix');
+	assert.equal(res.suggestion, '跑一下 auth 相关测试验证一下');
+	assert.equal(res.usage.cacheReadTokens, 3980);
+
+	const stream = harness.llmCalls.find((c) => c.stage === 'stream');
+	assert.equal(stream.params.system, undefined, 'must not override parent system prompt in fork-prefix mode');
+	assert.deepEqual(stream.params.tools, parentTools, 'must preserve parent tool declarations for Prompt Cache hit');
+	assert.equal(stream.params.toolHistory, parentToolHistory, 'must preserve parent toolHistory');
+	assert.equal(stream.params.messages.length, parentMessages.length + 1);
+	for (let i = 0; i < parentMessages.length; i += 1) {
+		assert.equal(stream.params.messages[i], parentMessages[i], `prefix message ${i} must stay byte-identical`);
+	}
+	assert.equal(stream.params.messages.at(-1).role, 'user');
+	assert.match(stream.params.messages.at(-1).content[0].text, /<composer_prediction_mode>/);
+});
+
+await test('Fork-Prefix Mode intercepts unexpected tool-call and falls back cleanly to Standalone Mode', async () => {
+	let callIdx = 0;
+	const harness = createHostHarness({
+		messages: [
+			{ role: 'system', content: [{ type: 'text', text: 'Agent system' }] },
+			{ id: 'u1', role: 'user', content: [{ type: 'text', text: '改完这个文件' }] },
+			{ id: 'a1', role: 'assistant', content: [{ type: 'text', text: '已改完 app.ts。' }] },
+		],
+		requestHeader: {
+			config: { provider: 'deepseek-official', model: 'deepseek-flash' },
+			tools: [{ name: 'bash', description: 'Run shell', parameters: {} }],
+		},
+		streamBehavior: {
+			chunks() {
+				callIdx += 1;
+				if (callIdx === 1) {
+					return [{ type: 'tool-call', id: 'tc9', name: 'bash', arguments: { command: 'npm test' } }];
+				}
+				return [{ type: 'text-delta', text: '跑一下测试看看' }, { type: 'finish', reason: { kind: 'stop' } }];
+			},
+		},
+	});
+
+	const res = await harness.callRoute('/api/prompt-predict', { body: { sessionId: 's1' } });
+	assert.equal(res.ok, true);
+	assert.equal(res.mode, 'standalone');
+	assert.equal(res.suggestion, '跑一下测试看看');
+	assert.equal(callIdx, 2);
+});
+
+await test('Fork-Prefix Mode rejects assistant-voice bleed and falls back cleanly to Standalone Mode', async () => {
+	let callIdx = 0;
+	const harness = createHostHarness({
+		messages: [
+			{ role: 'system', content: [{ type: 'text', text: 'Agent system' }] },
+			{ id: 'u1', role: 'user', content: [{ type: 'text', text: '看一下报错' }] },
+			{ id: 'a1', role: 'assistant', content: [{ type: 'text', text: '发现了空指针问题。' }] },
+		],
+		requestHeader: {
+			config: { provider: 'deepseek-official', model: 'deepseek-flash' },
+		},
+		streamBehavior: {
+			chunks() {
+				callIdx += 1;
+				if (callIdx === 1) {
+					return [{ type: 'text-delta', text: '好的，我来帮你修复这个空指针问题。' }, { type: 'finish', reason: { kind: 'stop' } }];
+				}
+				return [{ type: 'text-delta', text: '直接修一下然后跑测试' }, { type: 'finish', reason: { kind: 'stop' } }];
+			},
+		},
+	});
+
+	const res = await harness.callRoute('/api/prompt-predict', { body: { sessionId: 's1' } });
+	assert.equal(res.ok, true);
+	assert.equal(res.mode, 'standalone');
+	assert.equal(res.suggestion, '直接修一下然后跑测试');
+	assert.equal(callIdx, 2);
+});
+
+await test('Standalone Mode generates suggestion with typed content parts and downgraded reasoningEffort when header absent', async () => {
 	const harness = createHostHarness({
 		messages: [
 			{ id: 'u1', role: 'user', content: [{ type: 'text', text: '帮我实现 debounce' }] },
@@ -135,6 +254,7 @@ await test('POST /api/prompt-predict generates suggestion with typed content par
 	});
 	const res = await harness.callRoute('/api/prompt-predict', { body: { sessionId: 's1' } });
 	assert.equal(res.ok, true);
+	assert.equal(res.mode, 'standalone');
 	assert.equal(res.suggestion, '给这个方法补几个边界用例');
 	assert.equal(res.cached, false);
 	assert.match(res.roundKey, /^[0-9a-f]{16}$/u);
@@ -229,9 +349,12 @@ await test('POST /api/prompt-predict skips with 0 history reads and 0 LLM calls 
 	assert.equal(harness.llmCalls.length, 0);
 });
 
-await test('POST /api/prompt-predict uses pinned custom model when useCustomModel=true', async () => {
+await test('POST /api/prompt-predict uses Standalone Mode when pinned to a different custom model', async () => {
 	const harness = createHostHarness({
 		initialConfig: { useCustomModel: true, predictProvider: 'openai', predictModel: 'gpt-4o-mini' },
+		requestHeader: {
+			config: { provider: 'deepseek-official', model: 'deepseek-flash' },
+		},
 		messages: [
 			{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'Explain mutex' }] },
 			{ id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'A mutex synchronizes shared state.' }] },
@@ -239,6 +362,7 @@ await test('POST /api/prompt-predict uses pinned custom model when useCustomMode
 	});
 	const res = await harness.callRoute('/api/prompt-predict', { body: { sessionId: 's1' } });
 	assert.equal(res.ok, true);
+	assert.equal(res.mode, 'standalone');
 	assert.deepEqual(res.model, { provider: 'openai', model: 'gpt-4o-mini' });
 });
 
@@ -252,7 +376,7 @@ await test('GET and POST /api/prompt-predict/settings read and persist volatile 
 		predictProvider: '',
 		predictModel: '',
 	});
-	assert.equal(initial.about.version, '1.0.0');
+	assert.equal(initial.about.version, '1.1.0');
 
 	const saved = await harness.callRoute('/api/prompt-predict/settings', {
 		method: 'POST',

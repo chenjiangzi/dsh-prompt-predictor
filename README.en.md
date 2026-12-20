@@ -16,7 +16,8 @@ Focused on one thing: after the assistant finishes replying and the composer is 
   - Click `↻` or press `Alt+↓` to reroll another candidate while avoiding previously shown ones;
   - Strictly scoped to the focused composer of the active session; respects CJK IME composition, `/` command and `@` mention menus, dialogs, and focus outside the composer.
 - **Dedicated settings**: toggle on/off anytime or pin a fast lightweight model under `Settings → Prompt Predictor` (follows the current session model by default).
-- **Lightweight and bounded**: reads only recent conversation text (up to 12 messages / 4,000 tokens by default; never images or attachments) and automatically downgrades `reasoningEffort` for reasoning models with clean fallback.
+- **Codex-style Fork-Prefix Sampling (Prompt Cache reuse)**: when following the current session's model, preserves the parent turn's exact `system`, tool declarations, `toolHistory`, and native `messages` prefix (seeing actual edited files, command outputs, and test failures) and appends a single prediction turn — maximizing accuracy while hitting provider **Prompt Cache**.
+- **Automatic tool-aware fallback**: when a different custom model is pinned (or if a fork attempt tries to invoke a tool or slips into assistant voice), falls back cleanly to a concise tool-aware standalone pass.
 
 ## Installation
 
@@ -61,7 +62,7 @@ Entry: `Settings → Prompt Predictor`
 | Option | Default | Behavior |
 | --- | --- | --- |
 | Show prompt predictions | **On** | Predicts your next prompt inline after each assistant reply; turning off stops history reads and model calls. |
-| Which model predicts | Off | Off: follows the current conversation's model. On: pins the selected model (a fast lightweight model is recommended). |
+| Which model predicts | Off | Off (recommended): follows the current session model to reuse the exact prefix and Prompt Cache for highest accuracy. On: pins a separate model. |
 
 ## Configuration (optional profile YAML overrides)
 

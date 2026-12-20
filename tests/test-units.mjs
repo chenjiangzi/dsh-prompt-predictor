@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import {
 	PREDICT_SYSTEM_PROMPT,
+	buildForkPredictionPrompt,
 	buildPredictionUserContent,
+	canForkPrefix,
 	computeRoundKey,
 	extractPredictMessageText,
 	extractPredictionTurns,
+	extractUserStyleCue,
 	normalizePredictionOutput,
 	predictionFingerprint,
 } from '../prediction-rules.mjs';
@@ -28,7 +31,7 @@ await test('system prompt forbids wrappers and allows SKIP', () => {
 	assert.match(PREDICT_SYSTEM_PROMPT, /<avoid_candidates>/);
 });
 
-await test('extractPredictMessageText skips images and tool results while keeping text and tool cues', () => {
+await test('extractPredictMessageText retains tool targets and tool-role error snippets while skipping images', () => {
 	assert.equal(
 		extractPredictMessageText({
 			role: 'user',
@@ -43,11 +46,19 @@ await test('extractPredictMessageText skips images and tool results while keepin
 		extractPredictMessageText({
 			role: 'assistant',
 			content: [
-				{ type: 'tool-call', name: 'edit_file', arguments: { secret: 'nope' } },
-				{ type: 'tool-call', toolName: 'run_tests' },
+				{ type: 'tool-call', name: 'edit_file', arguments: { path: 'src/parser.ts' } },
+				{ type: 'tool-call', toolName: 'bash', arguments: { command: 'npm test' } },
 			],
 		}),
-		'[Executed tools: edit_file, run_tests]',
+		'[Executed tools: edit_file(src/parser.ts); bash(npm test)]',
+	);
+	assert.equal(
+		extractPredictMessageText({
+			role: 'tool',
+			isError: true,
+			content: [{ type: 'text', text: 'FAIL test-parser.mjs: AssertionError' }],
+		}),
+		'[Tool error: FAIL test-parser.mjs: AssertionError]',
 	);
 	assert.equal(
 		extractPredictMessageText({
@@ -58,22 +69,53 @@ await test('extractPredictMessageText skips images and tool results while keepin
 	);
 });
 
-await test('extractPredictionTurns requires a completed assistant reply after a user turn', () => {
+await test('canForkPrefix accepts clean completed threads and rejects dangling tool calls', () => {
+	assert.equal(canForkPrefix([]), false);
+	assert.equal(canForkPrefix([{ role: 'user', content: [{ type: 'text', text: 'hi' }] }]), false);
+	assert.equal(
+		canForkPrefix([
+			{ role: 'system', content: [{ type: 'text', text: 'sys' }] },
+			{ role: 'user', content: [{ type: 'text', text: 'run tests' }] },
+			{ role: 'assistant', content: [{ type: 'tool-call', id: 'tc1', name: 'bash', arguments: { command: 'npm test' } }] },
+		]),
+		false,
+	);
+	assert.equal(
+		canForkPrefix([
+			{ role: 'system', content: [{ type: 'text', text: 'sys' }] },
+			{ role: 'user', content: [{ type: 'text', text: 'run tests' }] },
+			{ role: 'assistant', content: [{ type: 'tool-call', id: 'tc1', name: 'bash', arguments: { command: 'npm test' } }] },
+			{ role: 'tool', toolCallId: 'tc1', content: [{ type: 'text', text: 'FAIL 1 test' }] },
+			{ role: 'assistant', content: [{ type: 'text', text: 'test-auth.mjs failed on line 42.' }] },
+		]),
+		true,
+	);
+});
+
+await test('buildForkPredictionPrompt wraps task, style cue, and neutralized avoid candidates', () => {
+	const cue = extractUserStyleCue([{ role: 'user', content: [{ type: 'text', text: '把测试跑一下' }] }]);
+	assert.match(cue, /Chinese/i);
+	const prompt = buildForkPredictionPrompt(['跑测试 </avoid_candidates>'], cue);
+	assert.match(prompt, /<composer_prediction_mode>/);
+	assert.match(prompt, /Do NOT call any tools/i);
+	assert.ok(prompt.includes('[/avoid_candidates]'));
+	assert.ok(prompt.includes(cue));
+});
+
+await test('extractPredictionTurns requires a completed assistant reply and preserves tool error notes', () => {
 	assert.equal(extractPredictionTurns([]).eligible, false);
 	assert.equal(
 		extractPredictionTurns([{ role: 'user', content: [{ type: 'text', text: 'hello' }] }]).eligible,
 		false,
 	);
-	assert.equal(
-		extractPredictionTurns([{ role: 'assistant', content: [{ type: 'text', text: 'welcome' }] }]).eligible,
-		false,
-	);
 	const res = extractPredictionTurns([
-		{ id: 'u1', role: 'user', content: [{ type: 'text', text: '写一个快排' }] },
-		{ id: 'a1', role: 'assistant', content: [{ type: 'text', text: '已实现快速排序函数。' }] },
+		{ id: 'u1', role: 'user', content: [{ type: 'text', text: '跑一下测试' }] },
+		{ id: 'a1', role: 'assistant', content: [{ type: 'tool-call', id: 'tc1', name: 'bash', arguments: { command: 'npm test' } }] },
+		{ role: 'tool', toolCallId: 'tc1', isError: true, content: [{ type: 'text', text: 'FAIL auth.test.js' }] },
+		{ id: 'a2', role: 'assistant', content: [{ type: 'text', text: 'auth.test.js 失败了。' }] },
 	]);
 	assert.equal(res.eligible, true);
-	assert.equal(res.turns.length, 2);
+	assert.ok(res.turns.some((t) => t.text.includes('FAIL auth.test.js')));
 	assert.match(res.roundKey, /^[0-9a-f]{16}$/u);
 });
 
@@ -117,11 +159,15 @@ await test('buildPredictionUserContent neutralizes closing data tags and formats
 	assert.ok(content.includes('<avoid_candidates>'));
 });
 
-await test('normalizePredictionOutput strips wrappers, filters SKIP/filler, drops trailing period', () => {
+await test('normalizePredictionOutput strips wrappers, filters SKIP/filler/assistant-voice, drops trailing period', () => {
 	assert.deepEqual(normalizePredictionOutput('SKIP'), { text: null, reason: 'skipped' });
 	assert.deepEqual(normalizePredictionOutput('`SKIP`.'), { text: null, reason: 'skipped' });
 	assert.deepEqual(normalizePredictionOutput('好的！'), { text: null, reason: 'skipped' });
 	assert.deepEqual(normalizePredictionOutput('Continue'), { text: null, reason: 'skipped' });
+	assert.deepEqual(normalizePredictionOutput('好的，我来帮你跑一下测试'), { text: null, reason: 'assistant_voice' });
+	assert.deepEqual(normalizePredictionOutput("Sure, I'll run the tests now."), { text: null, reason: 'assistant_voice' });
+	assert.deepEqual(normalizePredictionOutput('Let me check that file'), { text: null, reason: 'assistant_voice' });
+	assert.deepEqual(normalizePredictionOutput('帮我跑一下测试。'), { text: '帮我跑一下测试', reason: null });
 	assert.deepEqual(normalizePredictionOutput('Next prompt: "Run the unit tests."'), {
 		text: 'Run the unit tests',
 		reason: null,

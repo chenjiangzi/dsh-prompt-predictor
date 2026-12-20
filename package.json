@@ -1,6 +1,6 @@
 {
   "name": "dsh-prompt-predictor",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Codex-style inline next-prompt predictions for DeepSeek Harness: ghosts a predicted follow-up in the empty composer after each assistant reply; Tab inserts without sending.",
   "type": "module",
   "icon": "icon.svg",
