@@ -25,7 +25,10 @@ function createHostHarness({
 } = {}) {
 	const routes = new Map();
 	const liveRowConfig = { ...initialConfig };
+	let sessionLookups = 0;
 	let deriveReads = 0;
+	let headerReads = 0;
+	let toolHistoryReads = 0;
 	const llmCalls = [];
 	const settingsUpdates = [];
 
@@ -36,13 +39,21 @@ function createHostHarness({
 			return messages;
 		},
 		requestHeader() {
+			headerReads += 1;
 			return requestHeader;
 		},
 		toolHistory() {
+			toolHistoryReads += 1;
 			return toolHistory;
 		},
 	};
-	const sessions = new Map([['s1', session]]);
+	const sessionsMap = new Map([['s1', session]]);
+	const sessions = {
+		get(id) {
+			sessionLookups += 1;
+			return sessionsMap.get(id);
+		},
+	};
 	const services = {
 		sessions,
 		sessionProjections: {
@@ -125,7 +136,10 @@ function createHostHarness({
 		liveRowConfig,
 		llmCalls,
 		settingsUpdates,
+		getSessionLookups: () => sessionLookups,
 		getDeriveReads: () => deriveReads,
+		getHeaderReads: () => headerReads,
+		getToolHistoryReads: () => toolHistoryReads,
 		setSessionRunning: (val) => { session.running = val; },
 		setMessages: (next) => { messages = next; },
 	};
@@ -186,34 +200,109 @@ await test('Codex Fork-Prefix Mode preserves exact parent system/messages/tools/
 	assert.match(stream.params.messages.at(-1).content[0].text, /<composer_prediction_mode>/);
 });
 
-await test('Fork-Prefix Mode intercepts unexpected tool-call and falls back cleanly to Standalone Mode', async () => {
-	let callIdx = 0;
+await test('Fork-Prefix Mode intercepts real DSH StreamChunk tool sequences on first chunk and falls back cleanly', async () => {
+	const cases = [
+		{
+			label: 'block-start(blockType: tool-call)',
+			firstTurnChunks: [
+				{ type: 'block-start', index: 0, blockType: 'tool-call' },
+				{ type: 'tool-call-delta', id: 'tc1', name: 'bash', argumentsDelta: '{"command":"npm test"}' },
+				{ type: 'finish', reason: { kind: 'tool-calls' } },
+			],
+			expectConsumed: 1,
+			expectAborted: true,
+		},
+		{
+			label: 'tool-call-delta',
+			firstTurnChunks: [
+				{ type: 'tool-call-delta', id: 'tc2', name: 'bash', argumentsDelta: '{}' },
+				{ type: 'text-delta', text: 'trailing text that must never be consumed' },
+			],
+			expectConsumed: 1,
+			expectAborted: true,
+		},
+		{
+			label: 'block-end(block.type: tool-call)',
+			firstTurnChunks: [
+				{ type: 'block-end', block: { type: 'tool-call', id: 'tc3', name: 'bash' } },
+				{ type: 'finish', reason: { kind: 'stop' } },
+			],
+			expectConsumed: 1,
+			expectAborted: true,
+		},
+		{
+			label: 'finish(reason.kind: tool-calls)',
+			firstTurnChunks: [
+				{ type: 'finish', reason: { kind: 'tool-calls' } },
+			],
+			expectConsumed: 1,
+			expectAborted: false,
+		},
+	];
+
+	for (const tc of cases) {
+		let callIdx = 0;
+		let firstTurnConsumed = 0;
+		let firstTurnSignalAborted = false;
+		const harness = createHostHarness({
+			messages: [
+				{ role: 'system', content: [{ type: 'text', text: 'Agent system' }] },
+				{ id: 'u1', role: 'user', content: [{ type: 'text', text: '改完这个文件' }] },
+				{ id: 'a1', role: 'assistant', content: [{ type: 'text', text: '已改完 app.ts。' }] },
+			],
+			requestHeader: {
+				config: { provider: 'deepseek-official', model: 'deepseek-flash' },
+				tools: [{ name: 'bash', description: 'Run shell', parameters: {} }],
+			},
+			streamBehavior: {
+				chunks(params) {
+					callIdx += 1;
+					if (callIdx === 1) {
+						return (function* gen() {
+							for (const chunk of tc.firstTurnChunks) {
+								firstTurnConsumed += 1;
+								yield chunk;
+							}
+						})();
+					}
+					firstTurnSignalAborted = Boolean(harness.llmCalls.find((c) => c.stage === 'stream')?.params?.signal?.aborted);
+					return [{ type: 'text-delta', text: '跑一下测试看看' }, { type: 'finish', reason: { kind: 'stop' } }];
+				},
+			},
+		});
+
+		const res = await harness.callRoute('/api/prompt-predict', { body: { sessionId: 's1' } });
+		assert.equal(res.ok, true, tc.label);
+		assert.equal(res.mode, 'standalone', tc.label);
+		assert.equal(res.suggestion, '跑一下测试看看', tc.label);
+		assert.equal(callIdx, 2, tc.label);
+		assert.equal(firstTurnConsumed, tc.expectConsumed, `${tc.label} must abort on the very first tool chunk`);
+		assert.equal(firstTurnSignalAborted, tc.expectAborted, `${tc.label} local abort state`);
+	}
+});
+
+await test('Fork-Prefix Mode accepts legitimate user plans without needless standalone fallback', async () => {
 	const harness = createHostHarness({
 		messages: [
 			{ role: 'system', content: [{ type: 'text', text: 'Agent system' }] },
-			{ id: 'u1', role: 'user', content: [{ type: 'text', text: '改完这个文件' }] },
-			{ id: 'a1', role: 'assistant', content: [{ type: 'text', text: '已改完 app.ts。' }] },
+			{ id: 'u1', role: 'user', content: [{ type: 'text', text: '看一下构建脚本' }] },
+			{ id: 'a1', role: 'assistant', content: [{ type: 'text', text: '已经修好构建脚本。' }] },
 		],
 		requestHeader: {
 			config: { provider: 'deepseek-official', model: 'deepseek-flash' },
-			tools: [{ name: 'bash', description: 'Run shell', parameters: {} }],
 		},
 		streamBehavior: {
 			chunks() {
-				callIdx += 1;
-				if (callIdx === 1) {
-					return [{ type: 'tool-call', id: 'tc9', name: 'bash', arguments: { command: 'npm test' } }];
-				}
-				return [{ type: 'text-delta', text: '跑一下测试看看' }, { type: 'finish', reason: { kind: 'stop' } }];
+				return [{ type: 'text-delta', text: '我来运行测试' }, { type: 'finish', reason: { kind: 'stop' } }];
 			},
 		},
 	});
 
 	const res = await harness.callRoute('/api/prompt-predict', { body: { sessionId: 's1' } });
 	assert.equal(res.ok, true);
-	assert.equal(res.mode, 'standalone');
-	assert.equal(res.suggestion, '跑一下测试看看');
-	assert.equal(callIdx, 2);
+	assert.equal(res.mode, 'fork-prefix');
+	assert.equal(res.suggestion, '我来运行测试');
+	assert.equal(harness.llmCalls.filter((c) => c.stage === 'stream').length, 1);
 });
 
 await test('Fork-Prefix Mode rejects assistant-voice bleed and falls back cleanly to Standalone Mode', async () => {
@@ -333,9 +422,11 @@ await test('POST /api/prompt-predict falls back when adapter rejects reasoningEf
 	assert.equal(rejected, true);
 });
 
-await test('POST /api/prompt-predict skips with 0 history reads and 0 LLM calls when enabled=false', async () => {
+await test('POST /api/prompt-predict skips with 0 session/header/toolHistory/derive reads and 0 LLM calls when enabled=false', async () => {
 	const harness = createHostHarness({
 		initialConfig: { enabled: false },
+		requestHeader: { config: { provider: 'deepseek-official', model: 'deepseek-flash' } },
+		toolHistory: { active: [], additions: [] },
 		messages: [
 			{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hello' }] },
 			{ id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'hi there' }] },
@@ -345,11 +436,52 @@ await test('POST /api/prompt-predict skips with 0 history reads and 0 LLM calls 
 	assert.equal(res.ok, true);
 	assert.equal(res.suggestion, null);
 	assert.equal(res.reason, 'disabled');
+	assert.equal(harness.getSessionLookups(), 0);
 	assert.equal(harness.getDeriveReads(), 0);
+	assert.equal(harness.getHeaderReads(), 0);
+	assert.equal(harness.getToolHistoryReads(), 0);
 	assert.equal(harness.llmCalls.length, 0);
 });
 
-await test('POST /api/prompt-predict uses Standalone Mode when pinned to a different custom model', async () => {
+await test('POST /api/prompt-predict keeps pinned model on Standalone Mode even when it matches session model and separates cache key', async () => {
+	let callCount = 0;
+	const harness = createHostHarness({
+		initialConfig: { useCustomModel: false, predictProvider: 'deepseek-official', predictModel: 'deepseek-flash' },
+		requestHeader: {
+			config: { provider: 'deepseek-official', model: 'deepseek-flash' },
+			tools: [{ name: 'bash', description: 'Run shell', parameters: {} }],
+		},
+		messages: [
+			{ role: 'system', content: [{ type: 'text', text: 'Agent system' }] },
+			{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'Explain mutex' }] },
+			{ id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'A mutex synchronizes shared state.' }] },
+		],
+		streamBehavior: {
+			chunks() {
+				callCount += 1;
+				return [{ type: 'text-delta', text: callCount === 1 ? '补一个死锁示例' : '对比一下 RwLock' }, { type: 'finish', reason: { kind: 'stop' } }];
+			},
+		},
+	});
+
+	// Following session model -> fork-prefix, DeepSeek omits sessionId.
+	const followRes = await harness.callRoute('/api/prompt-predict', { body: { sessionId: 's1' } });
+	assert.equal(followRes.ok, true);
+	assert.equal(followRes.mode, 'fork-prefix');
+	assert.equal(followRes.suggestion, '补一个死锁示例');
+	assert.equal(harness.llmCalls.find((c) => c.stage === 'stream').params.sessionId, undefined);
+
+	// Pinning the exact same provider+model -> standalone, and does NOT hit follow cache!
+	harness.liveRowConfig.useCustomModel = true;
+	const pinRes = await harness.callRoute('/api/prompt-predict', { body: { sessionId: 's1' } });
+	assert.equal(pinRes.ok, true);
+	assert.equal(pinRes.cached, false);
+	assert.equal(pinRes.mode, 'standalone');
+	assert.equal(pinRes.suggestion, '对比一下 RwLock');
+	assert.equal(callCount, 2);
+});
+
+await test('POST /api/prompt-predict uses Standalone Mode and forwards sessionId for non-DeepSeek pinned model', async () => {
 	const harness = createHostHarness({
 		initialConfig: { useCustomModel: true, predictProvider: 'openai', predictModel: 'gpt-4o-mini' },
 		requestHeader: {
@@ -364,6 +496,7 @@ await test('POST /api/prompt-predict uses Standalone Mode when pinned to a diffe
 	assert.equal(res.ok, true);
 	assert.equal(res.mode, 'standalone');
 	assert.deepEqual(res.model, { provider: 'openai', model: 'gpt-4o-mini' });
+	assert.equal(harness.llmCalls.find((c) => c.stage === 'stream').params.sessionId, 's1');
 });
 
 await test('GET and POST /api/prompt-predict/settings read and persist volatile preferences', async () => {

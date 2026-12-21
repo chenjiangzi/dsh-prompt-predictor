@@ -8,17 +8,19 @@ All notable changes to `dsh-prompt-predictor` are documented in this file.
 
 ### 新增与优化
 
-- 实现 **Codex 同款上下文前缀采样（Fork-Prefix Sampling）**：跟随当前会话模型时，直接继承父会话的 `requestHeader`（工具声明与配置）、`toolHistory` 与完整原生 `messages` 前缀，在末尾追加单条 `<composer_prediction_mode>` 预测指令；模型可完整看到真实文件修改、命令输出与测试报错，并直接命中服务端 Prompt Cache（返回 `mode` 与 `usage.cacheReadTokens`）。
-- 增强工具调用拦截与角色防泄漏：流式检测到模型尝试调用工具或滑回助手口吻时立即拦截，并自动回退为带工具目标与报错摘要的独立模式。
-- 全面升级预测提示词：强化用户语气/简短度锚定、针对助手提问/未验代码/测试失败/方案确认等场景的精准预测，并严格执行 `SKIP` 纪律。
+- 实现 **Codex 风格上下文前缀采样（Fork-Prefix Sampling）**：跟随当前会话模型时，复用当前会话完整投影前缀（含 `system`、历史轮次、工具声明、`toolHistory`、完整工具输出及历史中已有的图片/文件块），在末尾追加单条 `<composer_prediction_mode>` 预测指令，争取命中服务端 Prompt Cache（是否命中取决于服务商；返回 `mode` 与 `usage.cacheReadTokens`）。
+- 隐私边界与流式安全兜底：按真实 DSH `StreamChunk` 协议（`block-start.blockType` / `tool-call-delta` / `block-end.block` / `finish.reason.kind === 'tool-calls'`）在首个工具块即时拦截，并收紧助手口吻过滤避免误杀正常用户计划句；固定指定独立模型（即使与会话同模型）或触发回退时走独立模式，仅发裁剪后的最近文字与工具名称（最多 12 条 / 4000 token，不发送图片、附件、工具参数与工具输出正文）。
+- 明确预算与调用口径：`historyTokenBudget` / `historyMaxMessages` / `historyMessageChars` 仅约束独立/回退模式，前缀复用模式成本随会话增长；每次回复通常多一次预测调用，回退、重试或换一条时可能多次。
+- 全面升级预测提示词：强化用户语气/简短度锚定、针对助手提问/未验代码/测试失败/方案确认等场景的精准预测、统一中和包装标签防注入，并严格执行 `SKIP` 纪律。
 
 **English**
 
 ### Added & Improved
 
-- Implemented **Codex-style Fork-Prefix Sampling**: when following the active session model, reuses the parent turn's exact `requestHeader` (tools & config), `toolHistory`, and native `messages` prefix with one appended `<composer_prediction_mode>` turn, giving full visibility into edited files, command outputs, and errors while hitting provider Prompt Cache (reporting `mode` and `usage.cacheReadTokens`).
-- Added real-time tool-call interception and assistant-voice leak filtering with automatic fallback to a tool-aware Standalone Mode.
-- Upgraded prediction prompting for stronger user-voice fidelity, concrete follow-up prioritization (answering assistant questions, verifying edits, fixing failures, executing proposed plans), and strict `SKIP` discipline.
+- Implemented **Codex-style Fork-Prefix Sampling**: when following the active session model, reuses the current session's full projected prefix (`system`, earlier turns, tool declarations, `toolHistory`, complete tool outputs, and existing image/file blocks) with one appended `<composer_prediction_mode>` turn, aiming for provider Prompt Cache hits (best-effort depending on provider; reports `mode` and `usage.cacheReadTokens`).
+- Hardened stream interception and standalone privacy boundaries: matches the real DSH `StreamChunk` protocol (`block-start.blockType` / `tool-call-delta` / `block-end.block` / `finish.reason.kind === 'tool-calls'`) to abort on the very first tool chunk, tightened assistant-voice filtering so legitimate first-person user plans are never dropped, and kept pinned custom models (even matching the session model) and fallbacks on privacy-preserving Standalone Mode (trimmed recent text and tool names only — no images, attachments, raw tool arguments, or tool outputs).
+- Clarified budget and billing semantics: `historyTokenBudget` / `historyMaxMessages` / `historyMessageChars` apply to Standalone Mode only, fork-prefix input grows with session length, and fallback/retries/reroll may add model calls beyond the usual single prediction call per reply.
+- Upgraded prediction prompting for stronger user-voice fidelity, concrete follow-up prioritization, full wrapper-tag neutralization, and strict `SKIP` discipline.
 
 ## [1.0.0] - 2026-12-15
 

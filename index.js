@@ -3,12 +3,13 @@
  *
  * Provides Codex-style inline next-prompt predictions for DeepSeek Harness:
  *   - `POST /api/prompt-predict` — predicts the user's most likely concrete
- *     next message after a completed assistant turn. When running on the
- *     session's active model, uses Codex-style **Fork-Prefix Sampling**
- *     (reusing `session.requestHeader()`, `session.deriveMessages()`, and
- *     `session.toolHistory()` verbatim so the model sees full thread context +
- *     tool outputs and hits provider Prompt Cache), with clean tool-call
- *     interception and automatic fallback to tool-aware Standalone Mode.
+ *     next message after a completed assistant turn. When following the
+ *     session's active model (`useCustomModel !== true`), uses Codex-style
+ *     **Fork-Prefix Sampling** (reusing `session.requestHeader()`,
+ *     `session.deriveMessages()`, and `session.toolHistory()` verbatim so the
+ *     model sees the full projected thread prefix for best-effort Prompt Cache
+ *     reuse), with real-protocol tool-call interception and automatic fallback
+ *     to privacy-preserving Standalone Mode (trimmed recent text & tool names).
  *   - `GET/POST /api/prompt-predict/settings` — reads and persists live
  *     volatile preferences (`enabled`, `useCustomModel`, `predictProvider`,
  *     `predictModel`) through the Harness settings service.
@@ -256,15 +257,25 @@ function rememberPrediction(cache, sessionId, entry) {
 }
 
 /**
- * Pick a cache-preserving low reasoning effort when the parent route uses heavy
- * reasoning (`high`/`max`), leaving `off`/`none`/`minimal`/`low`/unset verbatim
- * so `thinking` mode never flips between enabled and disabled.
+ * Pick a fast low reasoning effort when the parent route uses heavy reasoning
+ * (`high`/`max`), leaving `off`/`none`/`minimal`/`low`/unset verbatim so
+ * `thinking` mode never flips between enabled and disabled. This changes the
+ * request parameters, so Prompt Cache hits remain best-effort.
  */
 function predictionReasoningEffort(route) {
 	if (typeof route?.reasoningEffort !== 'string' || route.reasoningEffort.length === 0) return undefined;
 	const lower = route.reasoningEffort.toLowerCase();
 	if (lower === 'off' || lower === 'none' || lower === 'minimal' || lower === 'low') return route.reasoningEffort;
 	return 'low';
+}
+
+/**
+ * DeepSeek adapters map `sessionId` to the `x-deepseek-harness-session-id`
+ * request header. Prediction calls are separate fork requests, so omit it for
+ * DeepSeek while passing it through to other adapters.
+ */
+function predictionSessionOption(route, sessionId) {
+	return sessionId === undefined || route.provider.toLowerCase().includes('deepseek') ? {} : { sessionId };
 }
 
 /** Extract compact cache/token usage metrics from a stream usage chunk. */
@@ -278,11 +289,12 @@ function pickUsage(raw) {
 	return Object.keys(out).length > 0 ? out : undefined;
 }
 
-/** True when a stream chunk indicates the model attempted to invoke a tool. */
+/** True when a real DSH StreamChunk indicates the model attempted to invoke a tool. */
 function isToolCallChunk(chunk) {
 	if (!chunk || typeof chunk !== 'object') return false;
-	if (chunk.type === 'tool-call' || chunk.type === 'tool-call-delta') return true;
-	if (chunk.type === 'block-start' && (chunk.block?.type === 'tool-call' || chunk.block?.type === 'tool_use')) return true;
+	if (chunk.type === 'tool-call-delta') return true;
+	if (chunk.type === 'block-start' && (chunk.blockType === 'tool-call' || chunk.blockType === 'tool_use')) return true;
+	if (chunk.type === 'block-end' && (chunk.block?.type === 'tool-call' || chunk.block?.type === 'tool_use')) return true;
 	return false;
 }
 
@@ -359,7 +371,7 @@ async function generateForkPrediction(scope, config, route, header, derived, too
 				...(toolHistory === undefined ? {} : { toolHistory }),
 				...(header.tools === undefined ? {} : { tools: header.tools }),
 				signal: callSignal,
-				...(sessionId === undefined || route.provider.toLowerCase().includes('deepseek') ? {} : { sessionId }),
+				...predictionSessionOption(route, sessionId),
 			})) {
 				signal.throwIfAborted();
 				if (isToolCallChunk(chunk)) {
@@ -379,7 +391,6 @@ async function generateForkPrediction(scope, config, route, header, derived, too
 					usage = pickUsage(chunk.usage) ?? usage;
 				} else if (chunk.type === 'finish') {
 					finish = chunk.reason;
-					usage = pickUsage(chunk.usage ?? finish?.usage) ?? usage;
 				}
 			}
 		} catch (error) {
@@ -486,7 +497,7 @@ async function generateStandalonePrediction(scope, config, route, turns, avoid, 
 			system: PREDICT_SYSTEM_PROMPT,
 			messages,
 			signal,
-			...(sessionId === undefined || route.provider.toLowerCase().includes('deepseek') ? {} : { sessionId }),
+			...predictionSessionOption(route, sessionId),
 		})) {
 			signal.throwIfAborted();
 			if (chunk.type === 'text-delta') {
@@ -498,7 +509,6 @@ async function generateStandalonePrediction(scope, config, route, turns, avoid, 
 				usage = pickUsage(chunk.usage) ?? usage;
 			} else if (chunk.type === 'finish') {
 				finish = chunk.reason;
-				usage = pickUsage(chunk.usage ?? finish?.usage) ?? usage;
 			}
 		}
 		signal.throwIfAborted();
@@ -533,12 +543,12 @@ async function generateStandalonePrediction(scope, config, route, turns, avoid, 
 	return { text: null, reason: 'empty', mode: 'standalone' };
 }
 
-/** Run one prediction pass: prefer Codex Fork-Prefix Mode when prefix matches route, else Standalone Mode. */
+/** Run one prediction pass: prefer Codex Fork-Prefix Mode when following the session model and prefix matches route, else Standalone Mode. */
 async function runPredictionOnce(scope, config, route, header, derived, toolHistory, turns, avoid, signal, limits, sessionId) {
 	const headerMatchesRoute = header?.config !== undefined
 		&& header.config.provider === route.provider
 		&& header.config.model === route.model;
-	const useForkPrefix = headerMatchesRoute && canForkPrefix(derived);
+	const useForkPrefix = config?.useCustomModel !== true && headerMatchesRoute && canForkPrefix(derived);
 
 	if (useForkPrefix) {
 		const forkOutcome = await generateForkPrediction(
@@ -591,7 +601,7 @@ async function predictNextPrompt(scope, config, payload, requestSignal, lifetime
 	}
 
 	const reroll = payload?.reroll === true;
-	const routeKey = `${route.provider}\u0000${route.model}`;
+	const routeKey = `${route.provider}\u0000${route.model}\u0000${effective.useCustomModel === true ? 'pin' : 'follow'}`;
 	const cached = predictCache.get(sessionId);
 	const rawAvoid = Array.isArray(payload?.avoid)
 		? payload.avoid.filter((item) => typeof item === 'string' && item.trim().length > 0).map((item) => item.trim())
@@ -635,6 +645,7 @@ async function predictNextPrompt(scope, config, payload, requestSignal, lifetime
 			}
 		}
 
+		signal.throwIfAborted();
 		if (outcome.text !== null || !reroll) {
 			rememberPrediction(predictCache, sessionId, {
 				roundKey: extracted.roundKey,

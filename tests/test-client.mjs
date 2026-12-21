@@ -375,6 +375,8 @@ await test('renders ghost overlay after assistant reply, accepts via Tab without
 				json: async () => ({
 					ok: true,
 					roundKey: 'r1',
+					mode: 'fork-prefix',
+					usage: { inputTokens: 4200, cacheReadTokens: 3900, outputTokens: 12 },
 					suggestion: body.reroll ? '把测试覆盖率也补上' : '现在运行 npm test 验证一下',
 				}),
 			};

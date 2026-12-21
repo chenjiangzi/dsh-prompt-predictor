@@ -16,8 +16,8 @@ Focused on one thing: after the assistant finishes replying and the composer is 
   - Click `↻` or press `Alt+↓` to reroll another candidate while avoiding previously shown ones;
   - Strictly scoped to the focused composer of the active session; respects CJK IME composition, `/` command and `@` mention menus, dialogs, and focus outside the composer.
 - **Dedicated settings**: toggle on/off anytime or pin a fast lightweight model under `Settings → Prompt Predictor` (follows the current session model by default).
-- **Codex-style Fork-Prefix Sampling (Prompt Cache reuse)**: when following the current session's model, preserves the parent turn's exact `system`, tool declarations, `toolHistory`, and native `messages` prefix (seeing actual edited files, command outputs, and test failures) and appends a single prediction turn — maximizing accuracy while hitting provider **Prompt Cache**.
-- **Automatic tool-aware fallback**: when a different custom model is pinned (or if a fork attempt tries to invoke a tool or slips into assistant voice), falls back cleanly to a concise tool-aware standalone pass.
+- **Codex-style Fork-Prefix Sampling (best-effort Prompt Cache reuse)**: when following the current session's model, reuses the current session's full projected prefix (including `system`, earlier turns, tool declarations, `toolHistory`, full tool outputs, and existing image/file blocks) with one appended prediction turn — maximizing accuracy while aiming for provider **Prompt Cache** hits (whether a hit occurs depends on the provider; input tokens grow with session length).
+- **Privacy-preserving Standalone Mode & automatic fallback**: pinning a separate model (even if it matches the active session model) or hitting a non-forkable boundary, unexpected tool call, or assistant-voice bleed falls back cleanly to Standalone Mode — sending only trimmed recent text and tool names (up to 12 messages / 4,000 tokens; never images, attachments, tool arguments, or tool outputs). Usually makes one extra model call per reply; fallback, retries, or reroll may make more.
 
 ## Installation
 
@@ -43,7 +43,7 @@ Make sure `"dsh-prompt-predictor"` is listed in `dsh.profile.bundles` inside the
 git clone https://github.com/chenjiangzi/dsh-prompt-predictor.git
 cd dsh-prompt-predictor
 npm run pack
-dsh plugin --profile desktop add ./dist/dsh-prompt-predictor-1.0.0.tgz
+dsh plugin --profile desktop add ./dist/dsh-prompt-predictor-1.1.0.tgz
 ```
 
 ## Usage
@@ -61,8 +61,8 @@ Entry: `Settings → Prompt Predictor`
 
 | Option | Default | Behavior |
 | --- | --- | --- |
-| Show prompt predictions | **On** | Predicts your next prompt inline after each assistant reply; turning off stops history reads and model calls. |
-| Which model predicts | Off | Off (recommended): follows the current session model to reuse the exact prefix and Prompt Cache for highest accuracy. On: pins a separate model. |
+| Show prompt predictions | **On** | Predicts your next prompt inline after each assistant reply; turning off stops history reads and model calls. Usually one extra call per reply; fallback, retries, or reroll may make more. |
+| Which model predicts | Off | Off (recommended): follows the current session model and reuses the full projected prefix (Prompt Cache hits depend on the provider) for highest accuracy. On: always uses the selected model in Standalone Mode with trimmed text and tool names only (bounded by standalone budgets; no images or tool outputs). |
 
 ## Configuration (optional profile YAML overrides)
 
@@ -82,9 +82,9 @@ The first 4 keys are managed by the Settings page; the last 6 are operational ca
     maxChars: 400
     maxOutputTokens: 320
     timeoutMs: 25000
-    historyTokenBudget: 4000
-    historyMaxMessages: 12
-    historyMessageChars: 2400
+    historyTokenBudget: 4000   # standalone/fallback mode only (fork mode follows session prefix length)
+    historyMaxMessages: 12     # standalone/fallback mode only
+    historyMessageChars: 2400  # standalone/fallback mode only
 ```
 
 ## Development & Tests
